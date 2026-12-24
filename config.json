@@ -1,0 +1,131 @@
+{
+  "adb": {
+    "adb_path": "adb",
+    "device_serial": "",
+    "command_timeout_sec": 15,
+    "uiautomator_dump_remote_path": "/sdcard/wechat_checker_ui.xml",
+    "wake_screen_on_start": true,
+    "ui_backend": "auto",
+    "ocr_scale_width": 640,
+    "ocr_min_score": 0.55
+  },
+  "transfer": {
+    "amount": "0.01",
+    "step_timeout_sec": 10.0,
+    "result_wait_timeout_sec": 8.0,
+    "poll_interval_sec": 0.35,
+    "action_delay_sec": 0.45,
+    "profile_load_delay_sec": 1.2,
+    "incoming_call_wait_timeout_sec": 60.0
+  },
+  "retry": {
+    "max_retries": 2,
+    "retry_delay_sec": 1.2,
+    "between_friends_delay_range_sec": [0.4, 0.9]
+  },
+  "paths": {
+    "output_dir": "output",
+    "deleted_list_file": "output/deleted_friends.txt",
+    "results_csv_file": "output/check_results.csv",
+    "results_json_file": "output/check_results.json",
+    "log_file": "output/wechat_checker.log",
+    "checkpoint_file": "output/checkpoint.json",
+    "debug_xml_dir": "output/debug_xml"
+  },
+  "detection": {
+    "max_friends": 0,
+    "resume_from_checkpoint": true,
+    "scroll_to_top_on_start": true,
+    "max_scroll_pages": 300,
+    "scroll_start_y_ratio": 0.70,
+    "scroll_end_y_ratio": 0.42,
+    "scroll_duration_ms": 1150,
+    "save_debug_xml_on_error": true,
+    "deleted_keywords": [
+      "非好友",
+      "你不是收款方好友",
+      "不是收款方好友",
+      "添加你为好友后才能发起转账",
+      "不是对方好友"
+    ],
+    "password_keywords": [
+      "请输入支付密码",
+      "支付密码",
+      "输入支付密码",
+      "使用密码",
+      "验证指纹",
+      "指纹支付",
+      "面容支付",
+      "确认支付",
+      "忘记密码"
+    ],
+    "abnormal_keywords": [
+      "好友关系是否正常",
+      "请确认你和他",
+      "请确认你和她",
+      "对方账号存在异常",
+      "账号存在异常",
+      "账号异常",
+      "对方账户异常",
+      "无法向对方转账",
+      "存在风险",
+      "拒收",
+      "功能已被限制",
+      "实名认证"
+    ],
+    "incoming_call_keywords": [
+      "邀请你视频通话",
+      "邀请你语音通话",
+      "正在等待对方接受邀请"
+    ],
+    "skip_names": [
+      "搜索",
+      "新的朋友",
+      "仅聊天的朋友",
+      "群聊",
+      "标签",
+      "标签与朋友权限",
+      "朋友权限",
+      "公众号",
+      "服务号",
+      "公众号、服务号和企业号",
+      "企业微信联系人",
+      "我的企业",
+      "微信团队",
+      "文件传输助手",
+      "微信支付",
+      "微信运动",
+      "腾讯新闻",
+      "微信游戏"
+    ],
+    "top_action_keywords": [
+      "新的朋友",
+      "仅聊天的朋友",
+      "群聊",
+      "标签与朋友权限",
+      "标签",
+      "公众号",
+      "服务号",
+      "企业微信联系人"
+    ],
+    "skip_self_names": []
+  },
+  "ui": {
+    "wechat_package": "com.tencent.mm",
+    "contacts_tab_text": "通讯录",
+    "main_tab_texts": ["微信", "通讯录", "发现", "我"],
+    "send_message_text": "发消息",
+    "more_function_desc_keywords": ["更多功能按钮", "更多功能", "更多"],
+    "chat_plus_button_ratios": [
+      [0.935, 0.948],
+      [0.935, 0.920],
+      [0.935, 0.960],
+      [0.935, 0.895]
+    ],
+    "chat_panel_anchor_texts": ["相册", "拍摄", "视频通话", "位置", "红包", "转账", "语音输入", "我的收藏"],
+    "transfer_entry_text": "转账",
+    "transfer_page_keywords": ["转账金额", "转账给", "添加转账说明"],
+    "dialog_dismiss_texts": ["知道了", "我知道了", "确定", "取消", "关闭"],
+    "password_cancel_desc_or_texts": ["关闭", "取消", "返回"]
+  }
+}

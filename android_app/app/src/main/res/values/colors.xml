@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="shizuku_bg">#F5F6FA</color>
+    <color name="shizuku_surface">#FFFFFF</color>
+    <color name="shizuku_outline">#E3E6F0</color>
+    <color name="shizuku_primary">#3F51B5</color>
+    <color name="shizuku_primary_container">#E8ECFA</color>
+    <color name="shizuku_on_primary_container">#1B2A7A</color>
+    <color name="shizuku_ok_container">#E6F4EA</color>
+    <color name="shizuku_ok_text">#137333</color>
+    <color name="shizuku_warn_container">#FEF7E0</color>
+    <color name="shizuku_warn_text">#B06000</color>
+    <color name="shizuku_danger">#C5221F</color>
+    <color name="shizuku_text_primary">#1A1C22</color>
+    <color name="shizuku_text_secondary">#5F6368</color>
+</resources>

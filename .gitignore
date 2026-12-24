@@ -1,0 +1,19 @@
+# 隐私数据与运行输出（严禁提交个人好友记录与调试截图）
+output/
+*.log
+__pycache__/
+*.py[cod]
+
+# Android 签名私钥与本机路径配置（严禁提交私钥）
+android_app/keystore/
+android_app/local.properties
+android_app/release/
+android_app/.gradle/
+android_app/build/
+android_app/app/build/
+android_app/.idea/
+*.jks
+*.keystore
+*.apk
+.DS_Store
+Thumbs.db
