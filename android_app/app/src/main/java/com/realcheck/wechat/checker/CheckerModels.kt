@@ -1,7 +1,5 @@
 package com.realcheck.wechat.checker
 
-import android.graphics.Rect
-
 enum class CheckStatus(val label: String) {
     NORMAL("未被删除"),
     DELETED("已被单删"),
@@ -10,14 +8,26 @@ enum class CheckStatus(val label: String) {
     ERROR("检测失败")
 }
 
+data class UiBounds(
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int
+) {
+    val width: Int get() = maxOf(0, right - left)
+    val height: Int get() = maxOf(0, bottom - top)
+    val centerX: Int get() = (left + right) / 2
+    val centerY: Int get() = (top + bottom) / 2
+}
+
 data class UiElement(
     val text: String,
-    val bounds: Rect
+    val bounds: UiBounds
 ) {
-    val centerX: Int get() = bounds.centerX()
-    val centerY: Int get() = bounds.centerY()
-    val width: Int get() = bounds.width()
-    val height: Int get() = bounds.height()
+    val centerX: Int get() = bounds.centerX
+    val centerY: Int get() = bounds.centerY
+    val width: Int get() = bounds.width
+    val height: Int get() = bounds.height
 }
 
 data class ScreenSnapshot(

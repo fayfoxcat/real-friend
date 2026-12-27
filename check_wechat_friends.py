@@ -590,48 +590,60 @@ class ADBClient:
     def press_back(self) -> None:
         self.keyevent(4)
 
+    def press_back_batch(self, count: int, interval_sec: float = 0.19) -> None:
+        """在单次 ADB Shell 调用内按间隔连发多次返回键，消除多层级回退的重复往返开销。"""
+        if count <= 0:
+            return
+        if count == 1:
+            self.press_back()
+            return
+        parts = []
+        for idx in range(count):
+            parts.append("input keyevent 4")
+            if idx < count - 1:
+                parts.append(f"sleep {interval_sec:.2f}")
+        self.logger.debug("ADB press_back_batch: count=%d, interval=%.2fs", count, interval_sec)
+        self.shell("; ".join(parts))
+
     def input_text(self, text: str) -> None:
         self.logger.debug("ADB input text: %s", text)
         self.shell("input", "text", text)
 
     def get_current_focus(self) -> str:
-        out = self.shell("dumpsys", "window", check=False)
+        # 设备端直接过滤，避免将数 MB 的完整 dumpsys window 回传到 PC
+        out = self.shell("dumpsys window | grep -E 'mCurrentFocus=|mFocusedApp=' | head -n 4", check=False)
         for line in out.splitlines():
             if "mCurrentFocus=" in line or "mFocusedApp=" in line:
                 return line.strip()
         return ""
 
     def is_screen_awake(self) -> bool:
-        power_out = self.shell("dumpsys", "power", check=False)
+        power_out = self.shell("dumpsys power | grep -m 2 'mWakefulness='", check=False)
         if "mWakefulness=Asleep" in power_out or "mWakefulness=Dozing" in power_out:
             return False
         return True
 
     def has_secure_window_in_focus(self) -> Tuple[bool, str]:
-        """检查当前前台窗口是否设置了 FLAG_SECURE（如微信支付密码弹窗）。"""
-        # Android 16 上 `dumpsys window windows` 不含 mCurrentFocus，需使用完整 `dumpsys window`
-        out = self.shell("dumpsys", "window", check=False)
+        """检查当前前台窗口是否设置了 FLAG_SECURE（设备端单遍 awk 过滤，极低传输开销）。"""
+        cmd = (
+            "dumpsys window | awk '"
+            "/mCurrentFocus=|mFocusedApp=/{print \"F:\" $0} "
+            "/FLAG_SECURE/{print \"SEC:\" $0}'"
+        )
+        out = self.shell(cmd, check=False)
         focus = ""
+        focused_app = ""
+        has_secure = False
         for line in out.splitlines():
-            if "mCurrentFocus=" in line:
-                focus = line.strip()
-                break
-        if not focus:
-            for line in out.splitlines():
-                if "mFocusedApp=" in line:
-                    focus = line.strip()
-                    break
-
-        if focus:
-            m = re.search(r"Window\{([0-9a-fA-F]+)\s", focus)
-            if m:
-                win_hash = m.group(1)
-                idx = out.find(f"Window{{{win_hash}")
-                if idx != -1:
-                    chunk = out[idx : idx + 3000]
-                    if "FLAG_SECURE" in chunk:
-                        return True, focus
-        return False, focus
+            if line.startswith("F:"):
+                content = line[2:].strip()
+                if "mCurrentFocus=" in content and not focus:
+                    focus = content
+                elif "mFocusedApp=" in content and not focused_app:
+                    focused_app = content
+            elif line.startswith("SEC:") and "FLAG_SECURE" in line:
+                has_secure = True
+        return has_secure, (focus or focused_app)
 
     def capture_screencap_png(self) -> bytes:
         proc = self.run_proc(["exec-out", "screencap", "-p"], timeout=self.command_timeout_sec)
@@ -759,8 +771,24 @@ class ResultStore:
         self.device_info = device_info
         self.config_snapshot = config_snapshot
         self.records: List[CheckRecord] = []
+        self._deleted_records: List[CheckRecord] = []
+        self._counts: Dict[str, int] = {status.value: 0 for status in CheckStatus}
         self.processed_keys: Set[str] = set()
         self.processed_display_names: Set[str] = set()
+
+    @staticmethod
+    def _atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+        tmp = path.with_name(f"{path.name}.tmp")
+        tmp.write_text(text, encoding=encoding)
+        os.replace(tmp, path)
+
+    def _rebuild_indices(self) -> None:
+        self._counts = {status.value: 0 for status in CheckStatus}
+        self._deleted_records = []
+        for rec in self.records:
+            self._counts[rec.status] = self._counts.get(rec.status, 0) + 1
+            if rec.status == CheckStatus.DELETED.value:
+                self._deleted_records.append(rec)
 
     def load_checkpoint(self, logger: logging.Logger) -> None:
         if not self.checkpoint_path.exists():
@@ -769,27 +797,42 @@ class ResultStore:
             data = json.loads(self.checkpoint_path.read_text(encoding="utf-8"))
             self.processed_keys = set(data.get("processed_keys", []))
             self.processed_display_names = set(data.get("processed_display_names", []))
+            self.records = []
             if self.results_json_path.exists():
                 existing = json.loads(self.results_json_path.read_text(encoding="utf-8"))
                 for item in existing.get("records", []):
                     self.records.append(CheckRecord(**item))
+            self._rebuild_indices()
             logger.info(
                 "已加载断点续检记录: 已处理标识 %d 个，历史记录 %d 条",
                 len(self.processed_keys),
                 len(self.records),
             )
         except Exception as exc:
+            self.records = []
+            self.processed_keys.clear()
+            self.processed_display_names.clear()
+            self._rebuild_indices()
             logger.warning("读取断点文件失败，将从空状态开始: %s", exc)
 
     def add_record(self, identity: FriendIdentity, record: CheckRecord) -> None:
         # 若已有同好友的历史失败记录，先移除旧失败记录再写入最新结果，避免重复
+        replaced_error = False
         if record.status != CheckStatus.ERROR.value:
+            before_len = len(self.records)
             self.records = [
                 r
                 for r in self.records
                 if not (r.display_name == record.display_name and r.status == CheckStatus.ERROR.value)
             ]
+            replaced_error = len(self.records) != before_len
         self.records.append(record)
+        if replaced_error:
+            self._rebuild_indices()
+        else:
+            self._counts[record.status] = self._counts.get(record.status, 0) + 1
+            if record.status == CheckStatus.DELETED.value:
+                self._deleted_records.append(record)
         # 仅将已确定结果的记录写入断点，检测失败（ERROR）的好友不锁死，方便后续重试或续跑重测
         if record.status != CheckStatus.ERROR.value:
             self.processed_keys.add(identity.unique_key)
@@ -841,20 +884,31 @@ class ResultStore:
         return saved_path
 
     def summary_counts(self) -> Dict[str, int]:
-        counts = {status.value: 0 for status in CheckStatus}
-        for rec in self.records:
-            counts[rec.status] = counts.get(rec.status, 0) + 1
+        counts = dict(self._counts)
         counts["总计"] = len(self.records)
         return counts
 
     def flush(self) -> None:
-        with self.results_csv_path.open("w", encoding="utf-8-sig", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=self.CSV_FIELDS)
-            writer.writeheader()
-            for rec in self.records:
-                writer.writerow(dataclasses.asdict(rec))
+        tmp_csv = self.results_csv_path.with_name(f"{self.results_csv_path.name}.tmp")
+        with tmp_csv.open("w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(self.CSV_FIELDS)
+            writer.writerows(
+                (
+                    r.friend_id,
+                    r.display_name,
+                    r.wechat_id,
+                    r.status,
+                    r.evidence,
+                    r.checked_at,
+                    r.attempts,
+                    r.error_detail,
+                )
+                for r in self.records
+            )
+        os.replace(tmp_csv, self.results_csv_path)
 
-        deleted_records = [r for r in self.records if r.status == CheckStatus.DELETED.value]
+        deleted_records = self._deleted_records
         lines = [
             f"# 微信被单删好友名单（更新时间: {now_str()}，共 {len(deleted_records)} 人）",
             "# 格式: 好友标识 | 判定状态 | 判定依据 | 检测时间",
@@ -862,25 +916,43 @@ class ResultStore:
         ]
         for rec in deleted_records:
             lines.append(f"{rec.friend_id} | {rec.status} | {rec.evidence} | {rec.checked_at}")
-        self.deleted_list_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self._atomic_write_text(self.deleted_list_path, "\n".join(lines) + "\n")
+
+        def _rec_dict(r: CheckRecord) -> Dict[str, Any]:
+            return {
+                "friend_id": r.friend_id,
+                "display_name": r.display_name,
+                "wechat_id": r.wechat_id,
+                "status": r.status,
+                "evidence": r.evidence,
+                "checked_at": r.checked_at,
+                "attempts": r.attempts,
+                "error_detail": r.error_detail,
+            }
 
         payload = {
             "started_at": self.started_at,
             "updated_at": now_str(),
             "device": self.device_info,
             "summary": self.summary_counts(),
-            "deleted_friends": [dataclasses.asdict(r) for r in deleted_records],
-            "records": [dataclasses.asdict(r) for r in self.records],
+            "deleted_friends": [_rec_dict(r) for r in deleted_records],
+            "records": [_rec_dict(r) for r in self.records],
             "config_snapshot": self.config_snapshot,
         }
-        self.results_json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        self._atomic_write_text(
+            self.results_json_path,
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+        )
 
         ckpt = {
             "updated_at": now_str(),
             "processed_keys": sorted(self.processed_keys),
             "processed_display_names": sorted(self.processed_display_names),
         }
-        self.checkpoint_path.write_text(json.dumps(ckpt, ensure_ascii=False, indent=2), encoding="utf-8")
+        self._atomic_write_text(
+            self.checkpoint_path,
+            json.dumps(ckpt, ensure_ascii=False, separators=(",", ":")),
+        )
 
 
 # ========================== 微信单删检测核心 ==========================
@@ -1167,17 +1239,22 @@ class WeChatFriendChecker:
         """
         self.ensure_wechat_foreground()
 
-        # 阶段 1：若当前在转账页/支付页/详情页等非主界面 Activity，先极速连续返回到 LauncherUI（不跑 OCR）
-        for fast_step in range(5):
+        # 阶段 1：根据当前焦点 Activity 深度智能批量返回至 LauncherUI（单次 ADB 往返替代 5 轮串行）
+        for fast_step in range(4):
             focus = self.adb.get_current_focus()
             if self.wechat_package not in focus:
                 self.ensure_wechat_foreground()
                 break
             if "LauncherUI" in focus:
                 break
-            self.logger.debug("极速返回主界面 (%d/5)，当前焦点: %s", fast_step + 1, focus)
-            self.adb.press_back()
-            time.sleep(0.38)
+            batch_count = 1
+            if "RemittanceUI" in focus:
+                batch_count = 4
+            elif "ChattingUI" in focus:
+                batch_count = 2
+            self.logger.debug("极速返回主界面 (%d/4, batch=%d)，当前焦点: %s", fast_step + 1, batch_count, focus)
+            self.adb.press_back_batch(batch_count, interval_sec=0.19)
+            time.sleep(0.24)
 
         # 阶段 2：在 LauncherUI 内确认是否已回到主 Tab 的「通讯录」
         for step in range(max_back_steps):

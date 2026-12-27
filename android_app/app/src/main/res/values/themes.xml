@@ -1,12 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.WeChatFriendChecker" parent="Theme.Material3.Light.NoActionBar">
-        <item name="colorPrimary">@color/shizuku_primary</item>
+    <style name="Theme.WeChatFriendChecker" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/rf_primary</item>
         <item name="colorOnPrimary">#FFFFFF</item>
-        <item name="colorPrimaryContainer">@color/shizuku_primary_container</item>
-        <item name="colorOnPrimaryContainer">@color/shizuku_on_primary_container</item>
-        <item name="android:windowBackground">@color/shizuku_bg</item>
-        <item name="android:statusBarColor">@color/shizuku_bg</item>
+        <item name="colorPrimaryContainer">@color/rf_primary_container</item>
+        <item name="colorOnPrimaryContainer">@color/rf_on_primary_container</item>
+        <item name="android:windowBackground">@color/rf_bg</item>
+        <item name="android:statusBarColor">@color/rf_bg</item>
+        <item name="android:navigationBarColor">@color/rf_bg</item>
         <item name="android:windowLightStatusBar">true</item>
     </style>
 </resources>

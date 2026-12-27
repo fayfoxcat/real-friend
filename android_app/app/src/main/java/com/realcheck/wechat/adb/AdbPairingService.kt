@@ -18,20 +18,26 @@ import com.realcheck.wechat.checker.CheckerController
 import io.github.muntashirakon.adb.android.AdbMdns
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 本机无线调试 ADB 配对前台服务：
  * 1. 通过 mDNS (_adb-tls-pairing._tcp.) 自动发现系统「使用配对码配对设备」广播的端口；
- * 2. 在系统通知栏提供 RemoteInput 输入框，用户无需离开配对码弹窗即可下拉输入 6 位配对码完成授权。
+ * 2. 在系统通知栏提供 RemoteInput 输入框，用户无需离开配对码弹窗即可下拉输入 6 位配对码完成授权；
+ * 3. 内置 10 分钟空闲超时与并发防重入，避免服务与 MulticastLock 长期残留。
  */
 class AdbPairingService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var adbMdns: AdbMdns? = null
     private var multicastLock: WifiManager.MulticastLock? = null
+    private var idleTimeoutJob: Job? = null
+    private val pairingInFlight = AtomicBoolean(false)
 
     @Volatile
     private var discoveredHost: String = "127.0.0.1"
@@ -107,6 +113,19 @@ class AdbPairingService : Service() {
             updateNotification(buildInputCodeNotification("已发现配对服务（端口 $port），点下方直接输入 6 位配对码"))
         }
         runCatching { adbMdns?.start() }
+
+        idleTimeoutJob = scope.launch {
+            delay(PAIRING_IDLE_TIMEOUT_MS)
+            stopPairingDiscovery()
+            CheckerController.adbClient.updateAuthStatus(
+                AdbAuthStatus(
+                    stage = AdbAuthStage.DISCONNECTED,
+                    message = "配对监听已超时自动关闭，如需配对请重新点击「通知栏配对」"
+                )
+            )
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
     }
 
     private fun handlePairingCodeSubmit(code: String) {
@@ -120,23 +139,32 @@ class AdbPairingService : Service() {
             updateNotification(buildInputCodeNotification("请输入 6 位数字配对码（端口 $port）"))
             return
         }
+        if (!pairingInFlight.compareAndSet(false, true)) {
+            return
+        }
 
         updateNotification(buildSearchingNotification("正在配对端口 $port，请稍候..."))
         scope.launch {
-            val (ok, msg) = CheckerController.adbClient.pairAndConnect(host, port, code)
-            if (ok) {
-                stopPairingDiscovery()
-                val mgr = getSystemService(NotificationManager::class.java)
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                mgr.notify(RESULT_NOTIF_ID, buildResultNotification("配对成功", msg))
-                stopSelf()
-            } else {
-                updateNotification(buildInputCodeNotification("$msg，请重新输入 6 位配对码（端口 $port）"))
+            try {
+                val (ok, msg) = CheckerController.adbClient.pairAndConnect(host, port, code)
+                if (ok) {
+                    stopPairingDiscovery()
+                    val mgr = getSystemService(NotificationManager::class.java)
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    mgr.notify(RESULT_NOTIF_ID, buildResultNotification("配对成功", msg))
+                    stopSelf()
+                } else {
+                    updateNotification(buildInputCodeNotification("$msg，请重新输入 6 位配对码（端口 $port）"))
+                }
+            } finally {
+                pairingInFlight.set(false)
             }
         }
     }
 
     private fun stopPairingDiscovery() {
+        idleTimeoutJob?.cancel()
+        idleTimeoutJob = null
         runCatching { adbMdns?.stop() }
         adbMdns = null
         runCatching {
@@ -258,5 +286,6 @@ class AdbPairingService : Service() {
         private const val CHANNEL_ID = "real_friend_adb_pairing"
         private const val NOTIF_ID = 20011
         private const val RESULT_NOTIF_ID = 20012
+        private const val PAIRING_IDLE_TIMEOUT_MS = 10 * 60 * 1000L
     }
 }

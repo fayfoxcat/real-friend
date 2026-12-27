@@ -6,16 +6,29 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedWriter
 import java.io.File
+import java.io.FileOutputStream
+import java.io.OutputStreamWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-class ResultRepository(context: Context) {
+/**
+ * 线程安全、原子落盘的结果与断点仓库：
+ * - 所有共享集合私有封装，彻底消除跨线程 ConcurrentModificationException；
+ * - 维护增量计数与缓存的单删列表，消除每次日志/状态更新 O(N) 重复遍历；
+ * - 全部持久化文件采用 tmp -> rename 原子写入，防止进程被杀时损毁 checkpoint / results；
+ * - 日志通过缓冲写入器追加，并节流 UI 日志快照推送，避免高频日志拖慢主线程。
+ */
+class ResultRepository(val outputDir: File) {
 
-    val outputDir: File = File(context.getExternalFilesDir(null) ?: context.filesDir, "WeChatFriendChecker").apply {
-        mkdirs()
-    }
+    constructor(context: Context) : this(
+        File(context.getExternalFilesDir(null) ?: context.filesDir, "WeChatFriendChecker").apply {
+            mkdirs()
+        }
+    )
+
     val deletedListFile = File(outputDir, "deleted_friends.txt")
     val resultsCsvFile = File(outputDir, "check_results.csv")
     val resultsJsonFile = File(outputDir, "check_results.json")
@@ -23,9 +36,20 @@ class ResultRepository(context: Context) {
     val logFile = File(outputDir, "wechat_checker.log")
 
     private val records = mutableListOf<CheckRecord>()
-    val processedKeys = linkedSetOf<String>()
-    val processedDisplayNames = linkedSetOf<String>()
-    private val recentLogs = ArrayDeque<String>()
+    private val deletedRecords = mutableListOf<CheckRecord>()
+    private val processedKeys = linkedSetOf<String>()
+    private val processedDisplayNames = linkedSetOf<String>()
+    private val recentLogs = ArrayDeque<String>(LOG_RING_CAPACITY + 1)
+
+    private var normalCount = 0
+    private var deletedCount = 0
+    private var abnormalCount = 0
+    private var skippedCount = 0
+    private var errorCount = 0
+
+    private val dateFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
+    private var logWriter: BufferedWriter? = null
+    private var lastLogPublishMs: Long = 0L
 
     private var startedAt: String = nowStr()
     private var deviceInfo: Map<String, String> = emptyMap()
@@ -44,7 +68,7 @@ class ResultRepository(context: Context) {
     val state: StateFlow<RuntimeSnapshotState> = _state.asStateFlow()
 
     @Synchronized
-    fun nowStr(): String = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
+    fun nowStr(): String = dateFmt.format(Date())
 
     @Synchronized
     fun setDeviceInfo(info: Map<String, String>) {
@@ -52,16 +76,30 @@ class ResultRepository(context: Context) {
     }
 
     @Synchronized
+    fun isKeyProcessed(key: String): Boolean = key in processedKeys
+
+    @Synchronized
+    fun isNameProcessed(displayName: String, normalizedKey: String): Boolean =
+        displayName in processedDisplayNames || normalizedKey in processedDisplayNames
+
+    @Synchronized
+    fun markNameProcessed(displayName: String, normalizedKey: String) {
+        processedDisplayNames.add(displayName)
+        processedDisplayNames.add(normalizedKey)
+    }
+
+    @Synchronized
     fun setTotalContactsCount(count: Int) {
         if (count > 0) {
             totalContactsCount = count
-            flush()
+            flushCheckpointOnly()
             publishState(running = _state.value.running, statusText = _state.value.statusText)
         }
     }
 
     @Synchronized
     fun setEtaText(eta: String) {
+        if (currentEtaText == eta) return
         currentEtaText = eta
         publishState(running = _state.value.running, statusText = _state.value.statusText)
     }
@@ -81,6 +119,7 @@ class ResultRepository(context: Context) {
         } else {
             isPaused = false
             currentEtaText = ""
+            flushLogWriter()
         }
         publishState(running = running, statusText = statusText)
     }
@@ -94,22 +133,27 @@ class ResultRepository(context: Context) {
     fun log(level: String, message: String) {
         val line = "${nowStr()} [$level] $message"
         runCatching {
-            outputDir.mkdirs()
-            logFile.appendText(line + "\n", Charsets.UTF_8)
+            val w = getOrOpenLogWriter()
+            w.write(line)
+            w.newLine()
+            if (level == "ERROR" || level == "WARN") {
+                w.flush()
+            }
         }
         recentLogs.addLast(line)
-        while (recentLogs.size > 300) {
+        while (recentLogs.size > LOG_RING_CAPACITY) {
             recentLogs.removeFirst()
         }
-        publishState(running = _state.value.running, statusText = _state.value.statusText)
+        val now = System.currentTimeMillis()
+        if (level == "ERROR" || now - lastLogPublishMs >= LOG_PUBLISH_THROTTLE_MS) {
+            lastLogPublishMs = now
+            publishState(running = _state.value.running, statusText = _state.value.statusText)
+        }
     }
 
     @Synchronized
     fun loadCheckpoint() {
-        records.clear()
-        processedKeys.clear()
-        processedDisplayNames.clear()
-        totalContactsCount = 0
+        resetInMemory()
         if (!checkpointFile.exists()) {
             publishState(running = _state.value.running, statusText = _state.value.statusText)
             return
@@ -131,23 +175,23 @@ class ResultRepository(context: Context) {
                 if (arr != null) {
                     for (i in 0 until arr.length()) {
                         val o = arr.getJSONObject(i)
-                        records.add(
-                            CheckRecord(
-                                friendId = o.optString("friend_id"),
-                                displayName = o.optString("display_name"),
-                                wechatId = o.optString("wechat_id"),
-                                status = o.optString("status"),
-                                evidence = o.optString("evidence"),
-                                checkedAt = o.optString("checked_at"),
-                                attempts = o.optInt("attempts", 1),
-                                errorDetail = o.optString("error_detail")
-                            )
+                        val rec = CheckRecord(
+                            friendId = o.optString("friend_id"),
+                            displayName = o.optString("display_name"),
+                            wechatId = o.optString("wechat_id"),
+                            status = o.optString("status"),
+                            evidence = o.optString("evidence"),
+                            checkedAt = o.optString("checked_at"),
+                            attempts = o.optInt("attempts", 1),
+                            errorDetail = o.optString("error_detail")
                         )
+                        appendRecordInternal(rec)
                     }
                 }
             }
             log("INFO", "已加载断点续检记录: 已处理标识 ${processedKeys.size} 个，历史记录 ${records.size} 条")
         }.onFailure {
+            resetInMemory()
             log("WARN", "读取断点文件失败，将从空状态开始: ${it.message}")
         }
         publishState(running = _state.value.running, statusText = _state.value.statusText)
@@ -155,11 +199,9 @@ class ResultRepository(context: Context) {
 
     @Synchronized
     fun clearAllHistory() {
-        records.clear()
-        processedKeys.clear()
-        processedDisplayNames.clear()
+        closeLogWriter()
+        resetInMemory()
         recentLogs.clear()
-        totalContactsCount = 0
         isPaused = false
         currentEtaText = ""
         listOf(deletedListFile, resultsCsvFile, resultsJsonFile, checkpointFile, logFile).forEach {
@@ -169,71 +211,162 @@ class ResultRepository(context: Context) {
     }
 
     @Synchronized
-    fun addRecord(identity: FriendIdentity, record: CheckRecord) {
+    fun addRecord(identity: FriendIdentity, record: CheckRecord, immediateFlush: Boolean = true) {
         if (record.status != CheckStatus.ERROR.label) {
-            records.removeAll { it.displayName == record.displayName && it.status == CheckStatus.ERROR.label }
+            val removed = records.removeAll {
+                it.displayName == record.displayName && it.status == CheckStatus.ERROR.label
+            }
+            if (removed) {
+                recomputeCounts()
+            }
             processedKeys.add(identity.uniqueKey)
             processedDisplayNames.add(identity.displayName)
             processedDisplayNames.add(identity.displayName.lowercase())
         }
-        records.add(record)
-        flush()
+        appendRecordInternal(record)
+        if (immediateFlush) {
+            flush()
+        }
         publishState(running = _state.value.running, statusText = _state.value.statusText)
     }
 
     @Synchronized
     fun flush() {
         outputDir.mkdirs()
+        flushLogWriter()
 
-        // 1. 保存完整 CSV（UTF-8 BOM）
-        val csvBuilder = StringBuilder()
+        // 1. 完整 CSV（UTF-8 BOM）
+        val csvBuilder = StringBuilder(records.size * 96 + 128)
         csvBuilder.append("\uFEFFfriend_id,display_name,wechat_id,status,evidence,checked_at,attempts,error_detail\n")
         for (r in records) {
-            csvBuilder.append(
-                listOf(
-                    r.friendId, r.displayName, r.wechatId, r.status,
-                    r.evidence, r.checkedAt, r.attempts.toString(), r.errorDetail
-                ).joinToString(",") { csvEscape(it) }
-            ).append('\n')
+            csvBuilder.append(csvEscape(r.friendId)).append(',')
+                .append(csvEscape(r.displayName)).append(',')
+                .append(csvEscape(r.wechatId)).append(',')
+                .append(csvEscape(r.status)).append(',')
+                .append(csvEscape(r.evidence)).append(',')
+                .append(csvEscape(r.checkedAt)).append(',')
+                .append(r.attempts).append(',')
+                .append(csvEscape(r.errorDetail)).append('\n')
         }
-        resultsCsvFile.writeText(csvBuilder.toString(), Charsets.UTF_8)
+        atomicWriteText(resultsCsvFile, csvBuilder.toString())
 
-        // 2. 保存被单删好友名单
-        val deleted = records.filter { it.status == CheckStatus.DELETED.label }
-        val delBuilder = StringBuilder()
-        delBuilder.append("# 微信被单删好友名单（更新时间: ${nowStr()}，共 ${deleted.size} 人）\n")
+        // 2. 被单删好友名单
+        val delBuilder = StringBuilder(deletedRecords.size * 80 + 128)
+        delBuilder.append("# 微信被单删好友名单（更新时间: ${nowStr()}，共 ${deletedRecords.size} 人）\n")
         delBuilder.append("# 格式: 好友标识 | 判定状态 | 判定依据 | 检测时间\n\n")
-        for (r in deleted) {
-            delBuilder.append("${r.friendId} | ${r.status} | ${r.evidence} | ${r.checkedAt}\n")
+        for (r in deletedRecords) {
+            delBuilder.append(r.friendId).append(" | ")
+                .append(r.status).append(" | ")
+                .append(r.evidence).append(" | ")
+                .append(r.checkedAt).append('\n')
         }
-        deletedListFile.writeText(delBuilder.toString(), Charsets.UTF_8)
+        atomicWriteText(deletedListFile, delBuilder.toString())
 
-        // 3. 保存 JSON 报告
+        // 3. JSON 报告
         val root = JSONObject().apply {
             put("started_at", startedAt)
             put("updated_at", nowStr())
             put("device", JSONObject(deviceInfo))
             put("summary", JSONObject().apply {
-                put(CheckStatus.NORMAL.label, records.count { it.status == CheckStatus.NORMAL.label })
-                put(CheckStatus.DELETED.label, deleted.size)
-                put(CheckStatus.ABNORMAL.label, records.count { it.status == CheckStatus.ABNORMAL.label })
-                put(CheckStatus.SKIPPED.label, records.count { it.status == CheckStatus.SKIPPED.label })
-                put(CheckStatus.ERROR.label, records.count { it.status == CheckStatus.ERROR.label })
+                put(CheckStatus.NORMAL.label, normalCount)
+                put(CheckStatus.DELETED.label, deletedCount)
+                put(CheckStatus.ABNORMAL.label, abnormalCount)
+                put(CheckStatus.SKIPPED.label, skippedCount)
+                put(CheckStatus.ERROR.label, errorCount)
                 put("总计", records.size)
             })
-            put("deleted_friends", JSONArray().apply { deleted.forEach { put(recordToJson(it)) } })
+            put("deleted_friends", JSONArray().apply { deletedRecords.forEach { put(recordToJson(it)) } })
             put("records", JSONArray().apply { records.forEach { put(recordToJson(it)) } })
         }
-        resultsJsonFile.writeText(root.toString(2), Charsets.UTF_8)
+        atomicWriteText(resultsJsonFile, root.toString())
 
-        // 4. 保存断点文件
+        // 4. 断点文件
+        flushCheckpointOnly()
+    }
+
+    private fun flushCheckpointOnly() {
+        outputDir.mkdirs()
         val ckpt = JSONObject().apply {
             put("updated_at", nowStr())
             put("total_contacts_count", totalContactsCount)
             put("processed_keys", JSONArray(processedKeys.sorted()))
             put("processed_display_names", JSONArray(processedDisplayNames.sorted()))
         }
-        checkpointFile.writeText(ckpt.toString(2), Charsets.UTF_8)
+        atomicWriteText(checkpointFile, ckpt.toString())
+    }
+
+    private fun atomicWriteText(target: File, content: String) {
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        tmp.writeText(content, Charsets.UTF_8)
+        if (!tmp.renameTo(target)) {
+            target.writeText(content, Charsets.UTF_8)
+            runCatching { tmp.delete() }
+        }
+    }
+
+    private fun resetInMemory() {
+        records.clear()
+        deletedRecords.clear()
+        processedKeys.clear()
+        processedDisplayNames.clear()
+        totalContactsCount = 0
+        normalCount = 0
+        deletedCount = 0
+        abnormalCount = 0
+        skippedCount = 0
+        errorCount = 0
+    }
+
+    private fun appendRecordInternal(rec: CheckRecord) {
+        records.add(rec)
+        when (rec.status) {
+            CheckStatus.NORMAL.label -> normalCount++
+            CheckStatus.DELETED.label -> {
+                deletedCount++
+                deletedRecords.add(rec)
+            }
+            CheckStatus.ABNORMAL.label -> abnormalCount++
+            CheckStatus.SKIPPED.label -> skippedCount++
+            CheckStatus.ERROR.label -> errorCount++
+        }
+    }
+
+    private fun recomputeCounts() {
+        normalCount = 0
+        deletedCount = 0
+        abnormalCount = 0
+        skippedCount = 0
+        errorCount = 0
+        deletedRecords.clear()
+        for (rec in records) {
+            when (rec.status) {
+                CheckStatus.NORMAL.label -> normalCount++
+                CheckStatus.DELETED.label -> {
+                    deletedCount++
+                    deletedRecords.add(rec)
+                }
+                CheckStatus.ABNORMAL.label -> abnormalCount++
+                CheckStatus.SKIPPED.label -> skippedCount++
+                CheckStatus.ERROR.label -> errorCount++
+            }
+        }
+    }
+
+    private fun getOrOpenLogWriter(): BufferedWriter {
+        logWriter?.let { return it }
+        outputDir.mkdirs()
+        val writer = BufferedWriter(OutputStreamWriter(FileOutputStream(logFile, true), Charsets.UTF_8), 8192)
+        logWriter = writer
+        return writer
+    }
+
+    private fun flushLogWriter() {
+        runCatching { logWriter?.flush() }
+    }
+
+    private fun closeLogWriter() {
+        runCatching { logWriter?.close() }
+        logWriter = null
     }
 
     private fun recordToJson(r: CheckRecord): JSONObject = JSONObject().apply {
@@ -253,7 +386,6 @@ class ResultRepository(context: Context) {
     }
 
     private fun publishState(running: Boolean, statusText: String) {
-        val deleted = records.filter { it.status == CheckStatus.DELETED.label }
         _state.value = RuntimeSnapshotState(
             running = running,
             paused = isPaused,
@@ -261,14 +393,19 @@ class ResultRepository(context: Context) {
             etaText = currentEtaText,
             totalContactsCount = totalContactsCount,
             totalCount = records.size,
-            normalCount = records.count { it.status == CheckStatus.NORMAL.label },
-            deletedCount = deleted.size,
-            abnormalCount = records.count { it.status == CheckStatus.ABNORMAL.label },
-            skippedCount = records.count { it.status == CheckStatus.SKIPPED.label },
-            errorCount = records.count { it.status == CheckStatus.ERROR.label },
-            deletedRecords = deleted,
+            normalCount = normalCount,
+            deletedCount = deletedCount,
+            abnormalCount = abnormalCount,
+            skippedCount = skippedCount,
+            errorCount = errorCount,
+            deletedRecords = deletedRecords.toList(),
             recentLogs = recentLogs.toList(),
             outputDirPath = outputDir.absolutePath
         )
+    }
+
+    companion object {
+        private const val LOG_RING_CAPACITY = 200
+        private const val LOG_PUBLISH_THROTTLE_MS = 250L
     }
 }
