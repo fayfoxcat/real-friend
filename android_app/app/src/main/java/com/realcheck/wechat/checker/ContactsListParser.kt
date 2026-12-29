@@ -46,18 +46,36 @@ internal object ContactsListParser {
     }
 
     fun isOnMainScreen(elements: List<UiElement>, screenH: Int): Boolean {
-        val bottomMinY = (screenH * 0.80f).toInt()
+        val bottomMinY = (screenH * 0.78f).toInt()
         var count = 0
         for (t in mainTabSet) {
             if (findExact(elements, listOf(t), minY = bottomMinY, maxY = screenH) != null) count++
         }
-        return count >= 3
+        if (count >= 2) return true
+        // 兜底：若底部出现「通讯录」或「发现」且顶部出现主 Tab 标题之一，也判定处于主界面
+        val hasBottomAnchor = findExact(elements, listOf("通讯录", "发现"), minY = bottomMinY, maxY = screenH) != null
+        val hasTopMainTitle = findContains(elements, listOf("微信", "通讯录", "发现"), minY = 0, maxY = (screenH * 0.18f).toInt()) != null
+        return hasBottomAnchor && hasTopMainTitle
     }
 
     fun isOnContactsTab(elements: List<UiElement>, screenH: Int): Boolean {
-        if (!isOnMainScreen(elements, screenH)) return false
         val topMaxY = (screenH * 0.18f).toInt()
-        return findExact(elements, listOf("通讯录"), minY = 0, maxY = topMaxY) != null
+        val topContactsTitle = findExact(elements, listOf("通讯录"), minY = 0, maxY = topMaxY) ?: return false
+        return isOnMainScreen(elements, screenH) ||
+            findContains(
+                elements,
+                listOf("新的朋友", "仅聊天的朋友", "群聊", "标签", "公众号", "星标朋友"),
+                minY = topContactsTitle.bounds.bottom,
+                maxY = screenH
+            ) != null
+    }
+
+    /** 判断通讯录是否已滚动到顶部（任意顶部功能行命中即视为到顶，兼容红点数字/OCR 轻微抖动）。 */
+    fun isAtContactsTop(elements: List<UiElement>, config: CheckerConfig): Boolean {
+        if (findExact(elements, listOf("新的朋友", "仅聊天的朋友", "群聊", "标签与朋友权限", "标签", "公众号")) != null) {
+            return true
+        }
+        return findContains(elements, config.topActionKeywords) != null
     }
 
     fun extractContactsTotal(elements: List<UiElement>): Int {

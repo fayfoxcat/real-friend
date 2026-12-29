@@ -1293,12 +1293,26 @@ class WeChatFriendChecker:
         raise NavigationError("多次返回后仍无法回到微信「通讯录」界面，请确认手机已解锁并停留在微信内。")
 
     def scroll_contacts_to_top(self) -> None:
-        """将通讯录滚动至顶部（按屏幕尺寸等比例滑动）。"""
+        """将通讯录滚动至顶部（按屏幕尺寸等比例滑动，任意顶部操作行命中或连续 2 次无变化即停止）。"""
         self.logger.info("将通讯录滚动至顶部...")
+        prev_sig: List[str] = []
+        unchanged = 0
         for _ in range(15):
             elements = self._dump()
-            if self._find_exact(elements, ["新的朋友"]) is not None:
+            if (
+                self._find_exact(elements, ["新的朋友", "仅聊天的朋友", "群聊", "标签与朋友权限", "标签", "公众号"]) is not None
+                or self._find_contains(elements, self.top_action_keywords) is not None
+            ):
                 return
+            sig = [e.text.strip() for e in elements if e.text.strip()][:6]
+            if sig and sig == prev_sig:
+                unchanged += 1
+                if unchanged >= 2:
+                    self.logger.info("通讯录顶部内容连续 2 次无变化，判定已到达顶部。")
+                    return
+            else:
+                unchanged = 0
+                prev_sig = sig
             self.adb.swipe_ratio(0.5, 0.25, 0.5, 0.82, duration_ms=260)
             time.sleep(0.4)
 

@@ -2,6 +2,9 @@ package com.realcheck.wechat.ocr
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
+import android.graphics.Rect
+import android.os.Build
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
@@ -19,10 +22,10 @@ import kotlin.coroutines.resumeWithException
 
 /**
  * 离线中文 OCR 引擎：
- * 1. 按需降采样（RGB_565 + inSampleSize=2）将单帧解码内存从 ~12.8MB 压至 ~1.6MB（-87.5%），
- *    并将识别坐标精确映射回原始分辨率；
+ * 1. 文字识别保持原生清晰度（RGB_565 降 50% 内存且不模糊底部小号 Tab 字体）；
+ *    带 cropYRatio 局部裁剪时使用 BitmapRegionDecoder 仅解码目标区域，进一步降低峰值内存；
  * 2. 黑屏/防截屏判定采用 inSampleSize=8 + 批量 getPixels()，单帧仅 ~100KB 且消除万次 JNI getPixel 调用；
- * 3. 支持任务结束后 release() 主动释放 ML Kit Native 权重，闲置时零模型内存常驻。
+ * 3. 支持任务结束后 close() 主动释放 ML Kit Native 权重，闲置时零模型内存常驻。
  */
 class OnDeviceOcrEngine {
 
@@ -104,84 +107,113 @@ class OnDeviceOcrEngine {
             )
         }
 
-        // 阶段 2：按目标宽 ~640~900px 降采样解码（RGB_565 内存减半，inSampleSize=2 面积降 75%）
-        val sampleSize = if (origW >= 960) 2 else 1
-        val decodeOpts = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
+        // 阶段 2：先用 1/8 缩略图极速判黑（~100KB），避免纯黑支付安全页分配全尺寸位图
+        val lumaOpts = BitmapFactory.Options().apply {
+            inSampleSize = 8
             inPreferredConfig = Bitmap.Config.RGB_565
         }
-        val sampledBitmap = BitmapFactory.decodeFile(pngFile.absolutePath, decodeOpts)
+        val thumbBmp = BitmapFactory.decodeFile(pngFile.absolutePath, lumaOpts)
             ?: return@withContext ScreenSnapshot(
                 elements = emptyList(),
                 isSecureOrBlack = true,
                 meanLuma = 0f,
                 captureNote = "截屏 PNG 解码失败（可能处于 FLAG_SECURE 防截屏页面）"
             )
+        val meanLuma = try {
+            computeMeanLumaFast(thumbBmp)
+        } finally {
+            thumbBmp.recycle()
+        }
+        if (meanLuma < 2.5f) {
+            return@withContext ScreenSnapshot(
+                elements = emptyList(),
+                isSecureOrBlack = true,
+                meanLuma = meanLuma,
+                width = origW,
+                height = origH,
+                captureNote = "截屏为纯黑画面 (mean_luma=${"%.2f".format(meanLuma)}，由支付安全防截屏导致)"
+            )
+        }
+
+        // 阶段 3：保持原生清晰度 RGB_565 解码（局部裁剪优先使用 BitmapRegionDecoder 节省内存）
+        var yOffset = 0
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = 1
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        val inferBitmap: Bitmap = if (cropYRatio != null) {
+            val y1 = (origH * cropYRatio.first).toInt().coerceIn(0, origH - 1)
+            val y2 = (origH * cropYRatio.second).toInt().coerceIn(y1 + 1, origH)
+            yOffset = y1
+            decodeRegionOrFallback(pngFile, Rect(0, y1, origW, y2), decodeOpts)
+        } else {
+            BitmapFactory.decodeFile(pngFile.absolutePath, decodeOpts)
+        } ?: return@withContext ScreenSnapshot(
+            elements = emptyList(),
+            isSecureOrBlack = true,
+            meanLuma = meanLuma,
+            width = origW,
+            height = origH,
+            captureNote = "截屏区域解码失败"
+        )
 
         try {
-            val meanLuma = computeMeanLumaFast(sampledBitmap)
-            if (meanLuma < 2.5f) {
-                return@withContext ScreenSnapshot(
-                    elements = emptyList(),
-                    isSecureOrBlack = true,
-                    meanLuma = meanLuma,
-                    width = origW,
-                    height = origH,
-                    captureNote = "截屏为纯黑画面 (mean_luma=${"%.2f".format(meanLuma)}，由支付安全防截屏导致)"
-                )
-            }
-
-            val sw = sampledBitmap.width
-            val sh = sampledBitmap.height
-            val scaleX = origW.toFloat() / sw.toFloat()
-            val scaleY = origH.toFloat() / sh.toFloat()
-
-            var yOffsetSampled = 0
-            val inferBitmap: Bitmap
-            val ownsInferBitmap: Boolean
-            if (cropYRatio != null) {
-                val y1 = (sh * cropYRatio.first).toInt().coerceIn(0, sh - 1)
-                val y2 = (sh * cropYRatio.second).toInt().coerceIn(y1 + 1, sh)
-                inferBitmap = Bitmap.createBitmap(sampledBitmap, 0, y1, sw, y2 - y1)
-                yOffsetSampled = y1
-                ownsInferBitmap = true
-            } else {
-                inferBitmap = sampledBitmap
-                ownsInferBitmap = false
-            }
-
-            try {
-                val result = recognizeBitmap(inferBitmap)
-                val elements = ArrayList<UiElement>(32)
-                for (block in result.textBlocks) {
-                    for (line in block.lines) {
-                        val txt = line.text.trim()
-                        val box = line.boundingBox ?: continue
-                        if (txt.isEmpty()) continue
-                        val mapped = UiBounds(
-                            (box.left * scaleX).toInt().coerceIn(0, origW),
-                            ((box.top + yOffsetSampled) * scaleY).toInt().coerceIn(0, origH),
-                            (box.right * scaleX).toInt().coerceIn(0, origW),
-                            ((box.bottom + yOffsetSampled) * scaleY).toInt().coerceIn(0, origH)
-                        )
-                        if (mapped.width <= 0 || mapped.height <= 0) continue
-                        elements.add(UiElement(text = txt, bounds = mapped))
-                    }
-                }
-                ScreenSnapshot(
-                    elements = elements,
-                    isSecureOrBlack = false,
-                    meanLuma = meanLuma,
-                    width = origW,
-                    height = origH
-                )
-            } finally {
-                if (ownsInferBitmap) {
-                    inferBitmap.recycle()
+            val result = recognizeBitmap(inferBitmap)
+            val elements = ArrayList<UiElement>(32)
+            for (block in result.textBlocks) {
+                for (line in block.lines) {
+                    val txt = line.text.trim()
+                    val box = line.boundingBox ?: continue
+                    if (txt.isEmpty()) continue
+                    val mapped = UiBounds(
+                        box.left.coerceIn(0, origW),
+                        (box.top + yOffset).coerceIn(0, origH),
+                        box.right.coerceIn(0, origW),
+                        (box.bottom + yOffset).coerceIn(0, origH)
+                    )
+                    if (mapped.width <= 0 || mapped.height <= 0) continue
+                    elements.add(UiElement(text = txt, bounds = mapped))
                 }
             }
+            ScreenSnapshot(
+                elements = elements,
+                isSecureOrBlack = false,
+                meanLuma = meanLuma,
+                width = origW,
+                height = origH
+            )
         } finally {
-            sampledBitmap.recycle()
+            inferBitmap.recycle()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun decodeRegionOrFallback(file: File, region: Rect, opts: BitmapFactory.Options): Bitmap? {
+        val regionBmp = runCatching {
+            val decoder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                BitmapRegionDecoder.newInstance(file.absolutePath)
+            } else {
+                BitmapRegionDecoder.newInstance(file.absolutePath, false)
+            }
+            try {
+                decoder.decodeRegion(region, opts)
+            } finally {
+                decoder.recycle()
+            }
+        }.getOrNull()
+        if (regionBmp != null) return regionBmp
+
+        val full = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return null
+        return try {
+            Bitmap.createBitmap(
+                full,
+                region.left.coerceIn(0, full.width - 1),
+                region.top.coerceIn(0, full.height - 1),
+                region.width().coerceIn(1, full.width - region.left.coerceIn(0, full.width - 1)),
+                region.height().coerceIn(1, full.height - region.top.coerceIn(0, full.height - 1))
+            )
+        } finally {
+            full.recycle()
         }
     }
 

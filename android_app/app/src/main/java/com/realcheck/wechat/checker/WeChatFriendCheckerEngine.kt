@@ -272,7 +272,8 @@ class WeChatFriendCheckerEngine(
             delay(240L)
         }
 
-        // 阶段 2：在 LauncherUI 内确认进入「通讯录」Tab
+        // 阶段 2：在 LauncherUI 内确认进入「通讯录」Tab（绝不在主界面盲目按 Back 导致退出微信）
+        var triedFallbackContactsTab = false
         for (step in 1..maxBackSteps) {
             checkNotStopped()
             waitIfNotificationShadeExpanded()
@@ -288,17 +289,25 @@ class WeChatFriendCheckerEngine(
                 continue
             }
 
-            if (ContactsListParser.isOnMainScreen(elements, capH())) {
-                var cur = elements
-                if (!ContactsListParser.isOnContactsTab(cur, capH())) {
-                    val bottomMinY = (capH() * 0.80f).toInt()
-                    val tab = ContactsListParser.findExact(cur, listOf("通讯录"), minY = bottomMinY, maxY = capH())
-                    if (tab != null) {
-                        tapElement(tab, 400L)
-                        cur = dumpElements()
-                    }
-                }
+            if (ContactsListParser.isOnContactsTab(elements, capH())) {
+                return elements
+            }
+
+            val bottomMinY = (capH() * 0.78f).toInt()
+            val contactsTabEl = ContactsListParser.findExact(elements, listOf("通讯录"), minY = bottomMinY, maxY = capH())
+            if (contactsTabEl != null) {
+                tapElement(contactsTabEl, 450L)
+                val cur = dumpElements()
                 if (ContactsListParser.isOnContactsTab(cur, capH())) return cur
+                continue
+            }
+
+            if (ContactsListParser.isOnMainScreen(elements, capH())) {
+                // 主界面底栏已识别但未精确扫出「通讯录」字样时，按微信固定四等分底栏点击第 2 个 Tab（x=0.375, y=0.95）
+                safeTapRatio(0.375f, 0.95f, 450L)
+                val cur = dumpElements()
+                if (ContactsListParser.isOnContactsTab(cur, capH())) return cur
+                continue
             }
 
             if (ContactsListParser.findContains(elements, config.deletedKeywords) != null ||
@@ -308,8 +317,18 @@ class WeChatFriendCheckerEngine(
                 continue
             }
 
+            // 当前焦点已是 LauncherUI 但暂未识别到底部 Tab 时，先尝试点击通讯录 Tab 位置而非直接按 Back 退出微信
+            if ("LauncherUI" in focus && !triedFallbackContactsTab) {
+                triedFallbackContactsTab = true
+                repo.log("INFO", "处于微信主界面，尝试点击底部「通讯录」标签页...")
+                safeTapRatio(0.375f, 0.95f, 480L)
+                val cur = dumpElements()
+                if (ContactsListParser.isOnContactsTab(cur, capH())) return cur
+                continue
+            }
+
             shell.pressBack()
-            delay(360L)
+            delay(380L)
         }
         throw IllegalStateException("多次返回后仍无法回到微信「通讯录」界面")
     }
@@ -347,11 +366,30 @@ class WeChatFriendCheckerEngine(
 
     private suspend fun scrollContactsToTop() {
         repo.log("INFO", "将通讯录快速滚动至顶部...")
-        safeTapRatio(0.965f, 0.27f, 400L)
+        safeTapRatio(0.965f, 0.27f, 420L)
+        var prevTopSig = emptyList<String>()
+        var unchangedCount = 0
         repeat(15) {
-            val els = dumpElements(Pair(0.08f, 0.50f))
-            if (ContactsListParser.findExact(els, listOf("新的朋友")) != null) return
-            safeSwipeRatio(0.5f, 0.22f, 0.5f, 0.86f, 200, 320L)
+            checkNotStopped()
+            val els = dumpElements(Pair(0.08f, 0.58f))
+            if (ContactsListParser.isAtContactsTop(els, config)) {
+                repo.log("INFO", "已确认到达通讯录顶部。")
+                return
+            }
+            val sig = els.map { OcrTextNormalizer.normalizeUiLabel(it.text) }
+                .filter { it.isNotEmpty() }
+                .take(6)
+            if (sig.isNotEmpty() && sig == prevTopSig) {
+                unchangedCount++
+                if (unchangedCount >= 2) {
+                    repo.log("INFO", "通讯录顶部内容连续 2 次无变化，判定已到达顶部。")
+                    return
+                }
+            } else {
+                unchangedCount = 0
+                prevTopSig = sig
+            }
+            safeSwipeRatio(0.5f, 0.22f, 0.5f, 0.86f, 200, 340L)
         }
     }
 

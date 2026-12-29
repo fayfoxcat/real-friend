@@ -78,6 +78,31 @@ class CheckerCoreTest {
     }
 
     @Test
+    fun `ContactsListParser tolerates partial bottom tabs and noisy top action rows`() {
+        val h = 2670
+        val cfg = CheckerConfig()
+
+        // Only 2 of 4 bottom tabs recognized by OCR -> still recognized as main screen
+        val partialMain = listOf(
+            UiElement("通讯录", UiBounds(400, 2500, 520, 2560)),
+            UiElement("发现", UiBounds(700, 2500, 800, 2560))
+        )
+        assertTrue(ContactsListParser.isOnMainScreen(partialMain, h))
+
+        // Top contacts title + top action row without all 4 bottom tabs -> recognized as contacts tab
+        val partialContacts = listOf(
+            UiElement("通讯录", UiBounds(500, 120, 700, 200)),
+            UiElement("新的朋友 3", UiBounds(200, 320, 480, 380))
+        )
+        assertTrue(ContactsListParser.isOnContactsTab(partialContacts, h))
+
+        // Noisy top rows ("新的朋友 3" or "标签与朋友权限" or "群聊") -> immediately recognized as top
+        assertTrue(ContactsListParser.isAtContactsTop(listOf(UiElement("新的朋友 3", UiBounds(200, 320, 480, 380))), cfg))
+        assertTrue(ContactsListParser.isAtContactsTop(listOf(UiElement("群聊", UiBounds(200, 470, 350, 530))), cfg))
+        assertFalse(ContactsListParser.isAtContactsTop(listOf(UiElement("张三", UiBounds(200, 470, 350, 530))), cfg))
+    }
+
+    @Test
     fun `ResultRepository handles dirty checkpoint, atomic writes, error replacement, and concurrent stress`() {
         val dir = createTempDirectory("rf_repo_test").toFile()
         try {
