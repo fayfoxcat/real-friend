@@ -18,8 +18,8 @@ fun resolveSigning(propKey: String, envKey: String, defaultVal: String = ""): St
         ?: defaultVal
 }
 
-val resolvedVersionName = (findProperty("appVersionName") as String?)?.removePrefix("v")?.takeIf { it.isNotBlank() } ?: "1.3.2"
-val resolvedVersionCode = (findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 10302
+val resolvedVersionName = (findProperty("appVersionName") as String?)?.removePrefix("v")?.takeIf { it.isNotBlank() } ?: "1.3.3"
+val resolvedVersionCode = (findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 10303
 
 android {
     namespace = "com.realcheck.wechat"
