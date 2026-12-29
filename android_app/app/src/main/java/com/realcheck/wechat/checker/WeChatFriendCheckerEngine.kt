@@ -188,7 +188,7 @@ class WeChatFriendCheckerEngine(
         if (initialSnapshot != null && initialSnapshot.isSecureOrBlack) {
             repeat(3) {
                 shell.pressBack()
-                delay(320L)
+                delay(160L)
                 val file = shell.captureScreenFile()
                 if (!ocr.isFileSecureOrBlack(file)) return
             }
@@ -200,7 +200,7 @@ class WeChatFriendCheckerEngine(
             if (!hasPwd && !snap.isSecureOrBlack) return
             if (snap.isSecureOrBlack) {
                 shell.pressBack()
-                delay(320L)
+                delay(160L)
             } else {
                 val closeBtn = ContactsListParser.findExact(
                     snap.elements,
@@ -208,10 +208,10 @@ class WeChatFriendCheckerEngine(
                     minY = 0,
                     maxY = (capH() * 0.65f).toInt()
                 )
-                if (closeBtn != null) tapElement(closeBtn, 320L)
+                if (closeBtn != null) tapElement(closeBtn, 160L)
                 else {
                     shell.pressBack()
-                    delay(320L)
+                    delay(160L)
                 }
             }
         }
@@ -223,11 +223,22 @@ class WeChatFriendCheckerEngine(
             return
         }
         val btn = ContactsListParser.findExact(elements, config.dialogDismissTexts)
-        if (btn != null) tapElement(btn, 360L)
+        if (btn != null) tapElement(btn, 180L)
         else {
             shell.pressBack()
-            delay(360L)
+            delay(180L)
         }
+    }
+
+    private suspend fun waitForFocusContains(keyword: String, timeoutMs: Long = 2500L): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            checkNotStopped()
+            val focus = shell.getCurrentFocus()
+            if (keyword in focus) return true
+            delay(100L)
+        }
+        return false
     }
 
     private suspend fun ensureWeChatForeground() {
@@ -235,7 +246,8 @@ class WeChatFriendCheckerEngine(
         if (config.wechatPackage !in focus) {
             repo.log("INFO", "微信不在前台（当前: ${focus.ifEmpty { "未知" }}），拉起微信...")
             shell.launchWeChat(config.wechatPackage)
-            delay(1500L)
+            // 焦点驱动：微信一进入前台立刻继续，不再固定死等 1.5s
+            waitForFocusContains(config.wechatPackage, timeoutMs = 3000L)
         }
     }
 
@@ -268,8 +280,8 @@ class WeChatFriendCheckerEngine(
                 "ContactInfoUI" in focus -> 1
                 else -> 1
             }
-            shell.pressBackBatch(batchCount, intervalMs = 190L)
-            delay(240L)
+            shell.pressBackBatch(batchCount, intervalMs = 135L)
+            waitForFocusContains("LauncherUI", timeoutMs = 600L)
         }
 
         // 阶段 2：在 LauncherUI 内确认进入「通讯录」Tab（绝不在主界面盲目按 Back 导致退出微信）
@@ -296,7 +308,7 @@ class WeChatFriendCheckerEngine(
             val bottomMinY = (capH() * 0.78f).toInt()
             val contactsTabEl = ContactsListParser.findExact(elements, listOf("通讯录"), minY = bottomMinY, maxY = capH())
             if (contactsTabEl != null) {
-                tapElement(contactsTabEl, 450L)
+                tapElement(contactsTabEl, 180L)
                 val cur = dumpElements()
                 if (ContactsListParser.isOnContactsTab(cur, capH())) return cur
                 continue
@@ -304,7 +316,7 @@ class WeChatFriendCheckerEngine(
 
             if (ContactsListParser.isOnMainScreen(elements, capH())) {
                 // 主界面底栏已识别但未精确扫出「通讯录」字样时，按微信固定四等分底栏点击第 2 个 Tab（x=0.375, y=0.95）
-                safeTapRatio(0.375f, 0.95f, 450L)
+                safeTapRatio(0.375f, 0.95f, 180L)
                 val cur = dumpElements()
                 if (ContactsListParser.isOnContactsTab(cur, capH())) return cur
                 continue
@@ -321,14 +333,14 @@ class WeChatFriendCheckerEngine(
             if ("LauncherUI" in focus && !triedFallbackContactsTab) {
                 triedFallbackContactsTab = true
                 repo.log("INFO", "处于微信主界面，尝试点击底部「通讯录」标签页...")
-                safeTapRatio(0.375f, 0.95f, 480L)
+                safeTapRatio(0.375f, 0.95f, 200L)
                 val cur = dumpElements()
                 if (ContactsListParser.isOnContactsTab(cur, capH())) return cur
                 continue
             }
 
             shell.pressBack()
-            delay(380L)
+            delay(200L)
         }
         throw IllegalStateException("多次返回后仍无法回到微信「通讯录」界面")
     }
@@ -426,11 +438,15 @@ class WeChatFriendCheckerEngine(
             config.chatPlusButtonRatios.forEach { if (it !in this) add(it) }
         }
         for ((rx, ry) in ratios) {
-            safeTapRatio(rx, ry, 450L)
-            val els = dumpElements(Pair(0.50f, 0.98f))
-            if (ContactsListParser.findContains(els, config.chatPanelAnchorTexts, minY = panelMinY) != null) {
-                cachedPlusRatio = Pair(rx, ry)
-                return els
+            safeTapRatio(rx, ry, 140L)
+            // 关键词驱动轮询面板锚点（最多快速检 2 帧），命中立即返回，不再盲等 450ms
+            repeat(2) { attempt ->
+                if (attempt > 0) delay(120L)
+                val els = dumpElements(Pair(0.50f, 0.98f))
+                if (ContactsListParser.findContains(els, config.chatPanelAnchorTexts, minY = panelMinY) != null) {
+                    cachedPlusRatio = Pair(rx, ry)
+                    return els
+                }
             }
         }
         throw IllegalStateException("在聊天界面未能打开右下角「+」更多功能面板")
@@ -445,8 +461,8 @@ class WeChatFriendCheckerEngine(
             transferEl = ContactsListParser.findTransferButton(els, minY = panelMinY, maxY = capH())
             if (transferEl != null) break
             if (page == 0) {
-                shell.swipeRatio(0.82f, 0.78f, 0.18f, 0.78f, 260)
-                delay(380L)
+                shell.swipeRatio(0.82f, 0.78f, 0.18f, 0.78f, 220)
+                delay(180L)
             }
         }
         if (transferEl == null) {
@@ -456,7 +472,8 @@ class WeChatFriendCheckerEngine(
         val tapY = maxOf(panelMinY, transferEl.centerY - (capH() * 0.025f).toInt())
         val (tx, ty) = shell.mapCapturePoint(transferEl.centerX, tapY)
         shell.tap(tx, ty)
-        delay(550L)
+        // 极短过渡后立即进入关键词轮询（转账金额 / 转账给 / 单删弹窗）
+        delay(140L)
 
         val (state, text, pageEls) = waitForCondition("转账页面或提示弹窗") { cur ->
             val del = ContactsListParser.findContains(cur, config.deletedKeywords)
@@ -505,10 +522,10 @@ class WeChatFriendCheckerEngine(
         if (yenNode != null) {
             val (tx, ty) = shell.mapCapturePoint(yenNode.centerX + (capW() * 0.12f).toInt(), yenNode.centerY)
             shell.tap(tx, ty)
-            delay(200L)
+            delay(80L)
         }
         shell.inputText(amount)
-        delay(240L)
+        delay(100L)
 
         var submitBtn = ContactsListParser.findTransferButton(transferElements, minY = (capH() * 0.45f).toInt(), maxY = capH())
             ?: ContactsListParser.findTransferButton(transferElements, minY = (capH() * 0.22f).toInt(), maxY = capH())
@@ -520,7 +537,8 @@ class WeChatFriendCheckerEngine(
         if (submitBtn == null) {
             throw IllegalStateException("在转账页面未找到「转账」确认按钮")
         }
-        tapElement(submitBtn, 550L)
+        // 点完确认转账仅短过渡 150ms 即进入密码/非好友关键词轮询，不再死等 550ms
+        tapElement(submitBtn, 150L)
     }
 
     private suspend fun waitAndJudgeTransferResult(): Pair<CheckStatus, String> {
@@ -584,6 +602,8 @@ class WeChatFriendCheckerEngine(
         displayName: String,
         rowElement: UiElement
     ): Triple<FriendIdentity, CheckStatus, String> {
+        // 关键词驱动进入详情页（不再固定死等 1.2s）
+        val tappedAtMs = System.currentTimeMillis()
         tapElement(rowElement, config.profileLoadDelayMs)
 
         val (pageKind, profileEls) = waitForCondition("好友「$displayName」详情页") { els ->
@@ -618,7 +638,20 @@ class WeChatFriendCheckerEngine(
             return Triple(identity, CheckStatus.SKIPPED, "详情页无「发消息」按钮（可能为本人或特殊账号）")
         }
 
-        tapElement(sendMsgBtn, 480L)
+        // 若页面含「朋友圈」且距点击尚不足 550ms，做一次轻量中下区域复核，防止朋友圈缩略图晚到导致「发消息」下移点歪
+        var targetSendBtn: UiElement = sendMsgBtn
+        val hasMomentsRow = ContactsListParser.findContains(profileEls, listOf("朋友圈")) != null
+        val elapsedMs = System.currentTimeMillis() - tappedAtMs
+        if (hasMomentsRow && elapsedMs < 550L) {
+            delay((550L - elapsedMs).coerceIn(80L, 260L))
+            val settledEls = dumpElements(Pair(0.32f, 0.92f))
+            val refreshed = ContactsListParser.findSendMessageButton(settledEls, capW(), capH())
+            if (refreshed != null) targetSendBtn = refreshed
+        }
+
+        // 点击「发消息」后等待 ChattingUI 焦点就绪即刻操作，不再固定死等 480ms
+        tapElement(targetSendBtn, 120L)
+        waitForFocusContains("ChattingUI", timeoutMs = 1800L)
 
         val (earlyRes, transferEls) = openTransferFromChat()
         if (earlyRes != null) {

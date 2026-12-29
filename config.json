@@ -13,15 +13,15 @@
     "amount": "0.01",
     "step_timeout_sec": 10.0,
     "result_wait_timeout_sec": 8.0,
-    "poll_interval_sec": 0.35,
-    "action_delay_sec": 0.45,
-    "profile_load_delay_sec": 1.2,
+    "poll_interval_sec": 0.12,
+    "action_delay_sec": 0.15,
+    "profile_load_delay_sec": 0.18,
     "incoming_call_wait_timeout_sec": 60.0
   },
   "retry": {
     "max_retries": 2,
-    "retry_delay_sec": 1.2,
-    "between_friends_delay_range_sec": [0.4, 0.9]
+    "retry_delay_sec": 0.8,
+    "between_friends_delay_range_sec": [0.15, 0.35]
   },
   "paths": {
     "output_dir": "output",
